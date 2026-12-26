@@ -76,12 +76,26 @@ This adds no gate and widens no access check: no one reads a photo, a tag or a c
 
 ## Query cost
 
-One join through `tag_closure`, indexed on both columns, adding one row per level of each listed tag before the `DISTINCT`. The filtered asset set and its `IN` are unchanged; `space-scope-query-cost.medium.spec.ts` (EXPLAIN row budget for every statement of `getFilterSuggestions`) passes. The narrowing predicate is the timeline's own.
+The levels come from `tag_closure` for the distinct tags on the listed photos (`tag_closure.id_descendant IN (SELECT tagId FROM tag_asset WHERE assetId IN …)`), not once per tagged photo: joining per photo returned the same rows but doubled the cost of a whole-library panel. Both columns of `tag_closure` are indexed. The filtered asset set and its `IN` are unchanged, and the narrowing predicate is the timeline's own.
+
+Measured for the #1605 review with `EXPLAIN ANALYZE` (best of three, the medium tests' Postgres), on one library of 6,110 tags four levels deep on 20,000 photos, and the same at ten times the size (61,100 tags, 200,000 photos):
+
+| Panel | Plan | 6,110 tags: before → after | 61,100 tags: before → after |
+| --- | --- | --- | --- |
+| A few photos (another user's, on the same server) | index scans; 9 `tag_closure` rows | 0.01 → 0.03 ms | 0.01 → 0.02 ms |
+| One week of the big library | index scans at 10× | 1.7 → 2.6 ms | 0.4 → 1.1 ms |
+| Narrowed by a leaf / a mid-level tag | bitmap index scans | 0.02 ms / 2.0 ms | 0.03 ms / 0.6 ms |
+| Narrowed by a root (611 / 1,222 tags below it) | `tag_closure` bitmap, `tag_asset` hash join | 6.3 ms | 15 ms (before: no photos at all, exact ids) |
+| The whole library | sequential scans, before and after | 12 → 17 ms | 177 → 263 ms |
+| Smart search, every photo a candidate | dominated by the candidate search | 16 → 21 ms | 508 → 492 ms |
+
+A whole-library panel reads every tagged photo before and after this change; the levels add the rest. Narrowing by a large branch scans `tag_asset` once, the planner's choice over a thousand index probes, as the timeline's `withAnyTagId` already does. `filter-parent-tags-query-cost.medium.spec.ts` keeps the small case: a panel over a few photos on a server holding 6,110 other tags reads fewer than 100 tag rows, for the browse list, the narrowing and the smart-search list; with `tag_closure_id_descendant_idx` dropped each reads 23,234 and fails. `space-scope-query-cost.medium.spec.ts` (EXPLAIN row budget for every statement of `getFilterSuggestions`) passes.
 
 ## Tests
 
 - `server/test/medium/specs/gallery/filter-parent-tags.medium.spec.ts`: levels listed, unused and trashed tags left out, one row per level, narrowing by a parent (panel lists and the standalone suggestion lists), a space member and the owner's levels, smart facets. Eight of its ten fail on the code before this change; the two that pass pin what already held (tags on no listed photo, smart-facet narrowing).
 - The RBAC oracle's nested tag, above.
+- `server/test/medium/specs/gallery/filter-parent-tags-query-cost.medium.spec.ts`: the query-cost guard above, mutation-checked by dropping the index.
 - `e2e/src/specs/server/api/filter-suggestions-parent-tags.e2e-spec.ts`: the list and the narrowing over HTTP.
 - `e2e/src/specs/web/spaces-filter-panel.e2e-spec.ts`, "should include child tag photos when selecting a parent tag": it asserted only `if (await parentItem.isVisible())`, and the parent row never rendered, so it passed without checking anything. It now requires the row, its "1 inside", the chip and one result.
 - Web: `tag-tree.spec.ts` (building, nearest listed level, flat lists, equal paths, open rows) and `tags-filter-tree.spec.ts` (top levels, opening, 12px a level to six levels, picking a parent, branches opening for a selection and closing again, own-name search with path, pinning beyond the page, flat libraries unchanged). Breaking the indent or the opening for a selection fails them.
